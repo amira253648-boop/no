@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
+from pydantic import BaseModel, Field
 
 from subloc.errors import SublocError
 from subloc.langs import LANGS
@@ -130,55 +131,103 @@ def check_url(url: str) -> None:
         raise HTTPException(400, "Bad link") from None
 
 
-def fetch_audio(url: str, media: Path) -> str:
-    """Download only the sound of the video at `url` into `media`; return its title."""
-    with tempfile.TemporaryDirectory(dir=DATA) as tmp:
+def cookie_file(cookies: list, path: Path) -> None:
+    """The browser's cookies in the Netscape format yt-dlp reads."""
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in cookies[:500]:
         try:
-            r = subprocess.run(
-                [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-progress", "-f", "bestaudio/best",
-                 "--max-filesize", f"{MAX_MB}M", "--no-simulate", "--print", "title", "--encoding", "utf-8",
-                 "-o", str(Path(tmp) / "media.%(ext)s"), "--", url],
-                capture_output=True, encoding="utf-8", errors="replace", timeout=1800,
-            )  # fmt: skip
-        except subprocess.TimeoutExpired as e:
-            raise SublocError("The download took too long.") from e
-        files = [f for f in Path(tmp).glob("media.*") if f.suffix not in (".part", ".ytdl")]
-        if r.returncode or not files:
-            print(r.stderr[-1000:])
-            last = (r.stderr.strip().splitlines() or ["file too large or not available"])[-1]
-            raise SublocError(f"Couldn't download the link: {last[:200]}")
-        files[0].replace(media)
-        return (r.stdout.strip().splitlines() or ["video"])[0]
+            domain = str(c["domain"])
+            row = [domain, "TRUE" if domain.startswith(".") else "FALSE", str(c.get("path", "/")),
+                   "TRUE" if c.get("secure") else "FALSE", str(int(c.get("expirationDate") or 0)),
+                   str(c["name"]), str(c["value"])]  # fmt: skip
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not any(ch in field for field in row for ch in "\t\r\n"):
+            lines.append("\t".join(row))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_link(job_id: str, url: str, source: str | None, target: str) -> None:
+def fetch_audio(urls: list[str], media: Path, session: dict) -> str:
+    """Try each address until one gives the sound; return the title. Cookies live only in the temp folder."""
+    error = "no link"
+    for url in urls:
+        with tempfile.TemporaryDirectory(dir=DATA) as tmp:
+            cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-progress", "-f", "bestaudio/best",
+                   "--max-filesize", f"{MAX_MB}M", "--no-simulate", "--print", "title", "--encoding", "utf-8",
+                   "-o", str(Path(tmp) / "media.%(ext)s")]  # fmt: skip
+            if session.get("cookies"):
+                cookie_file(session["cookies"], Path(tmp) / "cookies.txt")
+                cmd += ["--cookies", str(Path(tmp) / "cookies.txt")]
+            if session.get("userAgent"):
+                cmd += ["--user-agent", session["userAgent"]]
+            if session.get("referer") and session["referer"] != url:
+                cmd += ["--referer", session["referer"]]
+            try:
+                r = subprocess.run([*cmd, "--", url], capture_output=True, encoding="utf-8",
+                                   errors="replace", timeout=1800)  # fmt: skip
+            except subprocess.TimeoutExpired:
+                error = "the download took too long"
+                continue
+            files = [f for f in Path(tmp).glob("media.*") if f.suffix not in (".part", ".ytdl")]
+            if r.returncode or not files:
+                error = (r.stderr.strip().splitlines() or ["file too large or not available"])[-1]
+                print(error[:300])
+                continue
+            files[0].replace(media)
+            return (r.stdout.strip().splitlines() or ["video"])[0]
+    raise SublocError(f"Couldn't download the link: {error[:200]}")
+
+
+def run_link(job_id: str, urls: list[str], session: dict, source: str | None, target: str) -> None:
     job = jobs[job_id]
     media = DATA / f"{job_id}.media"
     try:
         job["status"] = "download"
-        title = fetch_audio(url, media)
+        title = fetch_audio(urls, media, session)
         job["name"] = "".join(c for c in title if c not in '\\/:*?"<>|')[:100] or "video"
     except Exception as e:
-        print(repr(e))
+        print(type(e).__name__)
         error = str(e) if isinstance(e, SublocError) else "Download failed. Check the server log."
         job.update(status="error", error=error, finished=time.time())
         return
     run(job_id, media, source, target)
 
 
-@app.post("/link")
-def create_from_link(url: str, target: str = "ar", source: str = ""):
+def queue_link(urls: list[str], session: dict, source: str, target: str) -> dict:
     if target not in LANGS or target == "mixed" or (source and source not in LANGS):
         raise HTTPException(400, "Unknown language")
-    check_url(url)
+    for url in urls:
+        check_url(url)
     cleanup()
     job_id = uuid.uuid4().hex
     with lock:
         if sum(1 for j in jobs.values() if not j.get("finished")) >= QUEUE:
             raise HTTPException(429, "The queue is full, try again later")
         jobs[job_id] = {"status": "queued", "progress": 0, "name": "video", "target": target}
-    worker.submit(run_link, job_id, url, source or None, target)
+    worker.submit(run_link, job_id, urls, session, source or None, target)
     return {"id": job_id}
+
+
+@app.post("/link")
+def create_from_link(url: str, target: str = "ar", source: str = ""):
+    return queue_link([url], {}, source, target)
+
+
+class Session(BaseModel):
+    """What the extension sends: the addresses it found and this site's session."""
+
+    urls: list[str] = Field(min_length=1, max_length=8)
+    cookies: list[dict] = []
+    userAgent: str = ""
+    referer: str = ""
+    target: str = "ar"
+    source: str = ""
+
+
+@app.post("/session")
+def create_from_session(data: Session):
+    session = {"cookies": data.cookies, "userAgent": data.userAgent[:400], "referer": data.referer}
+    return queue_link(data.urls, session, data.source, data.target)
 
 
 @app.get("/jobs/{job_id}")
