@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Subloc</title>
+<style>
+body{font:16px system-ui,sans-serif;background:#15131c;color:#eee;max-width:28rem;margin:3rem auto;padding:0 1rem}
+input,select,button{font:inherit;width:100%;box-sizing:border-box;margin:.4rem 0;padding:.6rem;border-radius:8px;border:1px solid #444;background:#211e2b;color:#eee}
+button{background:#6d4aff;border:0}button:disabled{opacity:.5}progress{width:100%}a{color:#a996ff}
+#msg{white-space:pre-line;overflow-wrap:anywhere}
+</style>
+<h1>ترجمة فيديو</h1>
+<p><a href="browse">تصفّح من السيرفر</a></p>
+<input id="link" type="url" dir="ltr" placeholder="الصق لينك الفيديو هنا">
+<textarea id="session" dir="ltr" rows="4" style="width:100%;box-sizing:border-box" placeholder="بيانات الجلسة (اختياري): الصقها هنا"></textarea>
+<p>أو ارفع ملف من جهازك:</p>
+<input type="file" id="file" accept="video/*,audio/*">
+<label>لغة الكلام<select id="source"><option value="">تلقائي</option><option value="en">English</option><option value="ja">日本語</option><option value="ko">한국어</option><option value="tr">Türkçe</option><option value="fr">Français</option><option value="es">Español</option><option value="ar">العربية</option></select></label>
+<label>الترجمة إلى<select id="target"><option value="ar">العربية</option><option value="en">English</option><option value="fr">Français</option><option value="es">Español</option><option value="tr">Türkçe</option></select></label>
+<button id="go">ابدأ</button>
+<progress id="bar" max="100" value="0" hidden></progress>
+<p id="msg"></p>
+<script>
+const $ = id => document.getElementById(id);
+const names = {queued:"في الانتظار", transcribe:"بيفرّغ الكلام", translate:"بيترجم", upload:"بيرفع", download:"بينزّل الصوت"};
+function fail(text){ $("msg").textContent = text; $("go").disabled = false; $("bar").hidden = true; }
+$("go").onclick = () => {
+  const file = $("file").files[0];
+  const link = $("link").value.trim();
+  const session = $("session").value.trim();
+  if (!file && !link && !session) return fail("حط لينك أو اختار ملف الأول");
+  $("go").disabled = true; $("bar").hidden = false; $("bar").value = 0;
+  if (session) return fromSession(session, link);
+  if (link) return fromLink(link);
+  const q = new URLSearchParams({name:file.name, source:$("source").value, target:$("target").value});
+  const x = new XMLHttpRequest();
+  x.open("POST", "jobs?" + q);
+  x.upload.onprogress = e => { $("bar").value = e.loaded / e.total * 100; $("msg").textContent = names.upload; };
+  x.onerror = () => fail("الرفع فشل");
+  x.onload = () => {
+    let r = {}; try { r = JSON.parse(x.responseText); } catch {}
+    if (x.status !== 200) return fail(r.detail || "خطأ " + x.status);
+    poll(r.id);
+  };
+  x.send(file);
+};
+async function fromLink(url){
+  $("msg").textContent = names.download;
+  const q = new URLSearchParams({url, source:$("source").value, target:$("target").value});
+  try {
+    const res = await fetch("link?" + q, {method:"POST"});
+    const r = await res.json().catch(() => ({}));
+    if (!res.ok) return fail(r.detail || "خطأ " + res.status);
+    poll(r.id);
+  } catch { fail("مش عارف أوصل للسيرفر"); }
+}
+async function fromSession(text, link){
+  let data;
+  try { data = JSON.parse(text); if (!Array.isArray(data.urls)) throw 0; }
+  catch { return fail("بيانات الجلسة مش مظبوطة، انسخها من الإضافة تاني"); }
+  if (link) data.urls = [link, ...data.urls].slice(0, 8);
+  data.source = $("source").value; data.target = $("target").value;
+  $("msg").textContent = names.download;
+  try {
+    const res = await fetch("session", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+    const r = await res.json().catch(() => ({}));
+    if (!res.ok) return fail(r.detail || "خطأ " + res.status);
+    $("session").value = "";
+    poll(r.id);
+  } catch { fail("مش عارف أوصل للسيرفر"); }
+}
+async function poll(id){
+  try {
+    const res = await fetch("jobs/" + id);
+    if (!res.ok) return fail("المهمة ضاعت (السيرفر اتعمله restart؟)");
+    const j = await res.json();
+    if (j.status === "error") return fail(j.error);
+    if (j.status === "done") {
+      $("bar").hidden = true; $("go").disabled = false;
+      const a = document.createElement("a");
+      a.href = "jobs/" + id + "/srt"; a.textContent = "نزّل ملف الترجمة";
+      $("msg").replaceChildren(a, document.createTextNode(" " + (j.warning || "")));
+      return;
+    }
+    $("bar").value = j.progress; $("msg").textContent = names[j.status] || j.status;
+  } catch {}
+  setTimeout(() => poll(id), 2000);
+}
+</script>
+</html>
