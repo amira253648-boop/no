@@ -1,23 +1,28 @@
 """Web page + job queue. One job at a time, files deleted after use: made for 1 GB of RAM."""
 
 import base64
+import ipaddress
 import os
 import secrets
 import shutil
+import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from subloc.errors import SublocError
 from subloc.langs import LANGS
 
-from . import core, live
+from . import core
 
 PASSWORD = os.getenv("APP_PASSWORD", "")
 DATA = Path(os.getenv("DATA_DIR", "data")).resolve()
@@ -34,7 +39,6 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 jobs: dict[str, dict] = {}
 worker = ThreadPoolExecutor(1)
 lock = threading.Lock()
-live_slots = threading.BoundedSemaphore(int(os.getenv("LIVE_PARALLEL", "2")))
 
 
 @app.middleware("http")
@@ -113,6 +117,70 @@ async def create(request: Request, name: str = "video", target: str = "ar", sour
     return {"id": job_id}
 
 
+def check_url(url: str) -> None:
+    """Only public web addresses: the server must not be used to reach its own network."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError
+        for info in socket.getaddrinfo(parts.hostname, None):
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                raise ValueError
+    except (ValueError, OSError):
+        raise HTTPException(400, "Bad link") from None
+
+
+def fetch_audio(url: str, media: Path) -> str:
+    """Download only the sound of the video at `url` into `media`; return its title."""
+    with tempfile.TemporaryDirectory(dir=DATA) as tmp:
+        try:
+            r = subprocess.run(
+                [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-progress", "-f", "bestaudio/best",
+                 "--max-filesize", f"{MAX_MB}M", "--no-simulate", "--print", "title", "--encoding", "utf-8",
+                 "-o", str(Path(tmp) / "media.%(ext)s"), "--", url],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=1800,
+            )  # fmt: skip
+        except subprocess.TimeoutExpired as e:
+            raise SublocError("The download took too long.") from e
+        files = [f for f in Path(tmp).glob("media.*") if f.suffix not in (".part", ".ytdl")]
+        if r.returncode or not files:
+            print(r.stderr[-1000:])
+            last = (r.stderr.strip().splitlines() or ["file too large or not available"])[-1]
+            raise SublocError(f"Couldn't download the link: {last[:200]}")
+        files[0].replace(media)
+        return (r.stdout.strip().splitlines() or ["video"])[0]
+
+
+def run_link(job_id: str, url: str, source: str | None, target: str) -> None:
+    job = jobs[job_id]
+    media = DATA / f"{job_id}.media"
+    try:
+        job["status"] = "download"
+        title = fetch_audio(url, media)
+        job["name"] = "".join(c for c in title if c not in '\\/:*?"<>|')[:100] or "video"
+    except Exception as e:
+        print(repr(e))
+        error = str(e) if isinstance(e, SublocError) else "Download failed. Check the server log."
+        job.update(status="error", error=error, finished=time.time())
+        return
+    run(job_id, media, source, target)
+
+
+@app.post("/link")
+def create_from_link(url: str, target: str = "ar", source: str = ""):
+    if target not in LANGS or target == "mixed" or (source and source not in LANGS):
+        raise HTTPException(400, "Unknown language")
+    check_url(url)
+    cleanup()
+    job_id = uuid.uuid4().hex
+    with lock:
+        if sum(1 for j in jobs.values() if not j.get("finished")) >= QUEUE:
+            raise HTTPException(429, "The queue is full, try again later")
+        jobs[job_id] = {"status": "queued", "progress": 0, "name": "video", "target": target}
+    worker.submit(run_link, job_id, url, source or None, target)
+    return {"id": job_id}
+
+
 @app.get("/jobs/{job_id}")
 def status(job_id: str):
     if job_id not in jobs:
@@ -126,25 +194,3 @@ def download(job_id: str):
     if not job or job["status"] != "done":
         raise HTTPException(404, "Not ready")
     return FileResponse(DATA / f"{job_id}.srt", filename=f"{job['name']}.{job['target']}.srt")
-
-
-@app.post("/live")
-async def live_chunk(request: Request, target: str = "ar", source: str = "", session: str = ""):
-    """One short recording from the browser extension; answers with its translated lines."""
-    if target not in LANGS or target == "mixed" or (source and (source not in LANGS or source == "mixed")):
-        raise HTTPException(400, "Unknown language")
-    audio = bytearray()
-    async for chunk in request.stream():
-        audio += chunk
-        if len(audio) > 2 * 1024 * 1024:
-            raise HTTPException(413, "The audio chunk is too large")
-    if not audio:
-        raise HTTPException(400, "Empty audio")
-    if not live_slots.acquire(blocking=False):
-        raise HTTPException(429, "Server busy")
-    try:
-        return await run_in_threadpool(live.process, bytes(audio), source or None, target, session[:64])
-    except SublocError as e:
-        raise HTTPException(502, str(e)) from e
-    finally:
-        live_slots.release()
