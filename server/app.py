@@ -11,12 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from subloc.errors import SublocError
 from subloc.langs import LANGS
 
-from . import core
+from . import core, live
 
 PASSWORD = os.getenv("APP_PASSWORD", "")
 DATA = Path(os.getenv("DATA_DIR", "data")).resolve()
@@ -33,6 +34,7 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 jobs: dict[str, dict] = {}
 worker = ThreadPoolExecutor(1)
 lock = threading.Lock()
+live_slots = threading.BoundedSemaphore(int(os.getenv("LIVE_PARALLEL", "2")))
 
 
 @app.middleware("http")
@@ -124,3 +126,25 @@ def download(job_id: str):
     if not job or job["status"] != "done":
         raise HTTPException(404, "Not ready")
     return FileResponse(DATA / f"{job_id}.srt", filename=f"{job['name']}.{job['target']}.srt")
+
+
+@app.post("/live")
+async def live_chunk(request: Request, target: str = "ar", source: str = "", session: str = ""):
+    """One short recording from the browser extension; answers with its translated lines."""
+    if target not in LANGS or target == "mixed" or (source and (source not in LANGS or source == "mixed")):
+        raise HTTPException(400, "Unknown language")
+    audio = bytearray()
+    async for chunk in request.stream():
+        audio += chunk
+        if len(audio) > 2 * 1024 * 1024:
+            raise HTTPException(413, "The audio chunk is too large")
+    if not audio:
+        raise HTTPException(400, "Empty audio")
+    if not live_slots.acquire(blocking=False):
+        raise HTTPException(429, "Server busy")
+    try:
+        return await run_in_threadpool(live.process, bytes(audio), source or None, target, session[:64])
+    except SublocError as e:
+        raise HTTPException(502, str(e)) from e
+    finally:
+        live_slots.release()
