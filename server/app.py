@@ -3,6 +3,7 @@
 import base64
 import ipaddress
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -147,10 +148,22 @@ def cookie_file(cookies: list, path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def why(url: str, message: str) -> str:
+    """One readable line per address, without the secret part after '?'."""
+    parts = urlsplit(url)
+    message = re.sub(r"\?[^\s'\")>]+", "?…", message)
+    hints = {"404": "اللينك مش موجود أو انتهى", "403": "الموقع رافض السيرفر", "401": "محتاج تسجيل دخول",
+             "429": "طلبات كتير، استنى شوية", "Unsupported URL": "الصفحة دي مفيهاش فيديو الأداة تعرفه",
+             "DRM": "الفيديو محمي ومش هينزل", "Cloudflare": "فحص الروبوت منع السيرفر",
+             "not a bot": "فحص الروبوت منع السيرفر", "timed out": "الموقع اتأخر في الرد"}  # fmt: skip
+    hint = next((v for k, v in hints.items() if k in message), "خطأ غير معروف")
+    return f"{parts.hostname}{parts.path[-40:]}: {hint}\n{message[:200]}"
+
+
 def fetch_audio(urls: list[str], media: Path, session: dict) -> str:
     """Try each address until one gives the sound; return the title. Cookies live only in the temp folder."""
-    error = "no link"
-    for url in urls:
+    errors = []
+    for n, url in enumerate(urls, 1):
         with tempfile.TemporaryDirectory(dir=DATA) as tmp:
             cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-progress", "-f", "bestaudio/best",
                    "--max-filesize", f"{MAX_MB}M", "--no-simulate", "--print", "title", "--encoding", "utf-8",
@@ -166,16 +179,17 @@ def fetch_audio(urls: list[str], media: Path, session: dict) -> str:
                 r = subprocess.run([*cmd, "--", url], capture_output=True, encoding="utf-8",
                                    errors="replace", timeout=1800)  # fmt: skip
             except subprocess.TimeoutExpired:
-                error = "the download took too long"
+                errors.append(f"{n}) " + why(url, "timed out"))
                 continue
             files = [f for f in Path(tmp).glob("media.*") if f.suffix not in (".part", ".ytdl")]
             if r.returncode or not files:
-                error = (r.stderr.strip().splitlines() or ["file too large or not available"])[-1]
-                print(error[:300])
+                last = (r.stderr.strip().splitlines() or ["file too large or not available"])[-1]
+                errors.append(f"{n}) " + why(url, last))
+                print(errors[-1])
                 continue
             files[0].replace(media)
             return (r.stdout.strip().splitlines() or ["video"])[0]
-    raise SublocError(f"Couldn't download the link: {error[:200]}")
+    raise SublocError("مقدرتش أنزّل:\n" + "\n".join(errors))
 
 
 def run_link(job_id: str, urls: list[str], session: dict, source: str | None, target: str) -> None:
