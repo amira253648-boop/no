@@ -257,3 +257,8 @@ def download(job_id: str):
     if not job or job["status"] != "done":
         raise HTTPException(404, "Not ready")
     return FileResponse(DATA / f"{job_id}.srt", filename=f"{job['name']}.{job['target']}.srt")
+
+
+from .browser import add_browser  # noqa: E402
+
+add_browser(app, check_url, queue_link)
