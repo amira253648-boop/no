@@ -8,6 +8,8 @@ input,select,button{font:inherit;width:100%;box-sizing:border-box;margin:.4rem 0
 button{background:#6d4aff;border:0}button:disabled{opacity:.5}progress{width:100%}a{color:#a996ff}
 </style>
 <h1>ترجمة فيديو</h1>
+<input id="link" type="url" dir="ltr" placeholder="الصق لينك الفيديو هنا">
+<p>أو ارفع ملف من جهازك:</p>
 <input type="file" id="file" accept="video/*,audio/*">
 <label>لغة الكلام<select id="source"><option value="">تلقائي</option><option value="en">English</option><option value="ja">日本語</option><option value="ko">한국어</option><option value="tr">Türkçe</option><option value="fr">Français</option><option value="es">Español</option><option value="ar">العربية</option></select></label>
 <label>الترجمة إلى<select id="target"><option value="ar">العربية</option><option value="en">English</option><option value="fr">Français</option><option value="es">Español</option><option value="tr">Türkçe</option></select></label>
@@ -16,12 +18,14 @@ button{background:#6d4aff;border:0}button:disabled{opacity:.5}progress{width:100
 <p id="msg"></p>
 <script>
 const $ = id => document.getElementById(id);
-const names = {queued:"في الانتظار", transcribe:"بيفرّغ الكلام", translate:"بيترجم", upload:"بيرفع"};
+const names = {queued:"في الانتظار", transcribe:"بيفرّغ الكلام", translate:"بيترجم", upload:"بيرفع", download:"بينزّل الصوت"};
 function fail(text){ $("msg").textContent = text; $("go").disabled = false; $("bar").hidden = true; }
 $("go").onclick = () => {
   const file = $("file").files[0];
-  if (!file) return fail("اختار ملف الأول");
-  $("go").disabled = true; $("bar").hidden = false;
+  const link = $("link").value.trim();
+  if (!file && !link) return fail("حط لينك أو اختار ملف الأول");
+  $("go").disabled = true; $("bar").hidden = false; $("bar").value = 0;
+  if (link) return fromLink(link);
   const q = new URLSearchParams({name:file.name, source:$("source").value, target:$("target").value});
   const x = new XMLHttpRequest();
   x.open("POST", "jobs?" + q);
@@ -34,6 +38,16 @@ $("go").onclick = () => {
   };
   x.send(file);
 };
+async function fromLink(url){
+  $("msg").textContent = names.download;
+  const q = new URLSearchParams({url, source:$("source").value, target:$("target").value});
+  try {
+    const res = await fetch("link?" + q, {method:"POST"});
+    const r = await res.json().catch(() => ({}));
+    if (!res.ok) return fail(r.detail || "خطأ " + res.status);
+    poll(r.id);
+  } catch { fail("مش عارف أوصل للسيرفر"); }
+}
 async function poll(id){
   try {
     const res = await fetch("jobs/" + id);
